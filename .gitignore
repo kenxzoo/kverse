@@ -1,0 +1,11 @@
+node_modules
+.next
+dist
+.env
+*.log
+.DS_Store
+.kenverse-backup
+# Go
+daemon/bin
+daemon/*.exe
+backups

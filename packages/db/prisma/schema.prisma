@@ -1,0 +1,324 @@
+// Skema database kenverse
+generator client {
+  provider      = "prisma-client-js"
+  binaryTargets = ["native", "debian-openssl-3.0.x"]
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ───────────── Enum ─────────────
+
+enum Role {
+  ADMIN
+  USER
+}
+
+enum ServerStatus {
+  INSTALLING
+  INSTALL_FAILED
+  OFFLINE
+  STARTING
+  RUNNING
+  STOPPING
+  ERROR
+}
+
+enum StopType {
+  COMMAND // kirim teks ke stdin, mis. "stop"
+  SIGNAL  // kirim sinyal, mis. SIGTERM / SIGINT
+}
+
+// ───────────── Auth ─────────────
+
+model User {
+  id              String   @id @default(uuid()) @db.Uuid
+  extId           Int      @unique @default(autoincrement()) // ID angka untuk API kompatibel Pterodactyl
+  email           String   @unique
+  username        String   @unique
+  passwordHash    String // argon2id
+  role            Role     @default(USER)
+
+  // 2FA TOTP: secret disimpan terenkripsi (AES-256-GCM, kunci dari ENCRYPTION_KEY)
+  totpSecretEnc   String?
+  totpEnabled     Boolean  @default(false)
+  totpLastStep    Int? // langkah TOTP terakhir yang dipakai, cegah replay
+
+  // Proteksi brute force
+  failedLogins    Int      @default(0)
+  lockedUntil     DateTime?
+
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  sessions        Session[]
+  recoveryCodes   RecoveryCode[]
+  servers         Server[]
+  auditLogs       AuditLog[]
+  apiKeys         ApiKey[]
+
+  @@index([role])
+}
+
+model Session {
+  id          String   @id @default(uuid()) @db.Uuid
+  userId      String   @db.Uuid
+  tokenHash   String   @unique // SHA-256 dari token cookie; token asli tidak disimpan
+  csrfSecret  String // untuk validasi CSRF per sesi
+  ip          String?
+  userAgent   String?
+  createdAt   DateTime @default(now())
+  lastUsedAt  DateTime @default(now())
+  expiresAt   DateTime
+
+  user        User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([expiresAt])
+}
+
+model RecoveryCode {
+  id        String    @id @default(uuid()) @db.Uuid
+  userId    String    @db.Uuid
+  codeHash  String // hash argon2 dari kode pemulihan
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+// ───────────── Infrastruktur ─────────────
+
+model Location {
+  id          String   @id @default(uuid()) @db.Uuid
+  extId           Int      @unique @default(autoincrement()) // ID angka untuk API kompatibel Pterodactyl
+  short       String   @unique // mis. "id-jkt"
+  description String?
+  createdAt   DateTime @default(now())
+
+  nodes       Node[]
+}
+
+model Node {
+  id                 String    @id @default(uuid()) @db.Uuid
+  extId           Int      @unique @default(autoincrement()) // ID angka untuk API kompatibel Pterodactyl
+  name               String    @unique
+  description        String?
+  locationId         String    @db.Uuid
+
+  // Kapasitas dan overallocation (persen), dipakai saat memilih node untuk server baru
+  memoryMb           Int
+  memoryOverallocate Int       @default(0)
+  diskMb             Int
+  diskOverallocate   Int       @default(0)
+  uploadLimitMb      Int       @default(100)
+
+  // Autentikasi daemon: token = "<tokenId>.<secret>".
+  // tokenId publik (untuk lookup), secret hanya disimpan sebagai SHA-256.
+  tokenId            String    @unique
+  tokenHash          String
+  tokenRotatedAt     DateTime  @default(now())
+
+  // Status koneksi: sumber kebenaran ada di Redis (presence), kolom ini hanya cache
+  lastSeenAt         DateTime?
+  daemonVersion      String?
+  maintenance        Boolean   @default(false)
+
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
+
+  location           Location  @relation(fields: [locationId], references: [id])
+  allocations        Allocation[]
+  servers            Server[]
+
+  @@index([locationId])
+}
+
+// Alokasi IP:port di host node
+model Allocation {
+  id        String   @id @default(uuid()) @db.Uuid
+  extId           Int      @unique @default(autoincrement()) // ID angka untuk API kompatibel Pterodactyl
+  nodeId    String   @db.Uuid
+  ip        String // IP bind di host node, mis. 0.0.0.0
+  port      Int
+  alias     String? // IP/host publik yang ditampilkan ke pelanggan
+  note      String?
+  serverId  String?  @db.Uuid
+
+  node      Node     @relation(fields: [nodeId], references: [id], onDelete: Cascade)
+  server    Server?  @relation("ServerAllocations", fields: [serverId], references: [id], onDelete: SetNull)
+  primaryOf Server?  @relation("ServerPrimaryAllocation")
+
+  @@unique([nodeId, ip, port])
+  @@index([serverId])
+}
+
+// ───────────── Egg (template server) ─────────────
+
+model Egg {
+  id               String   @id @default(uuid()) @db.Uuid
+  extId           Int      @unique @default(autoincrement()) // ID angka untuk API kompatibel Pterodactyl
+  name             String   @unique
+  description      String?
+  dockerImage      String
+  startup          String // mis. "java -Xmx{{SERVER_MEMORY}}M -jar {{JARFILE}}"
+  stopType         StopType @default(COMMAND)
+  stopValue        String   @default("stop") // perintah atau nama sinyal
+  startupDoneRegex String? // regex baris console penanda status RUNNING
+
+  // Instalasi awal (opsional): jalan sekali di container terpisah
+  installImage     String?
+  installScript    String?
+
+  // Pola path yang tidak boleh disentuh file manager (glob relatif root server)
+  fileDenylist     String[] @default([])
+
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  author           String?
+  nestId           String?  @db.Uuid
+  nest             Nest?    @relation(fields: [nestId], references: [id], onDelete: SetNull)
+
+  variables        EggVariable[]
+  servers          Server[]
+}
+
+// Nest: pengelompokan egg (mis. Minecraft, Bot WhatsApp), setara nest Pterodactyl
+model Nest {
+  id          String   @id @default(uuid()) @db.Uuid
+  extId           Int      @unique @default(autoincrement()) // ID angka untuk API kompatibel Pterodactyl
+  name        String   @unique
+  description String?
+  author      String?
+  createdAt   DateTime @default(now())
+
+  eggs        Egg[]
+}
+
+model EggVariable {
+  id           String  @id @default(uuid()) @db.Uuid
+  eggId        String  @db.Uuid
+  name         String
+  description  String?
+  envKey       String // nama variabel environment, mis. JARFILE
+  defaultValue String  @default("")
+
+  // Aturan validasi (JSON), dicek dengan zod di panel dan daemon:
+  // { "type": "string|number|boolean|enum",
+  //   "required": true, "min": 1, "max": 64,
+  //   "regex": "^[a-zA-Z0-9._-]+$", "options": ["a","b"] }
+  rules        Json
+  userViewable Boolean @default(true)
+  userEditable Boolean @default(false)
+
+  egg          Egg     @relation(fields: [eggId], references: [id], onDelete: Cascade)
+  values       ServerVariable[]
+
+  @@unique([eggId, envKey])
+}
+
+// ───────────── Server ─────────────
+
+model Server {
+  id                  String       @id @default(uuid()) @db.Uuid
+  extId           Int      @unique @default(autoincrement()) // ID angka untuk API kompatibel Pterodactyl
+  shortId             String       @unique // 8 karakter hex; dipakai untuk nama container, direktori, network
+  name                String
+  description         String?
+  ownerId             String       @db.Uuid
+  nodeId              String       @db.Uuid
+  eggId               String       @db.Uuid
+
+  status              ServerStatus @default(INSTALLING)
+  suspended           Boolean      @default(false)
+  installedAt         DateTime?
+
+  // Batas resource (wajib > 0 di MVP; validasi di zod)
+  memoryMb            Int
+  swapMb              Int          @default(0)
+  cpuPercent          Int // 100 = 1 core penuh
+  diskMb              Int // soft limit, dipantau daemon
+  pidsLimit           Int          @default(512)
+
+  // Override per server (opsional)
+  startupOverride     String?
+  imageOverride       String?
+
+  primaryAllocationId String?      @unique @db.Uuid
+
+  createdAt           DateTime     @default(now())
+  updatedAt           DateTime     @updatedAt
+
+  owner               User         @relation(fields: [ownerId], references: [id])
+  node                Node         @relation(fields: [nodeId], references: [id])
+  egg                 Egg          @relation(fields: [eggId], references: [id])
+  primaryAllocation   Allocation?  @relation("ServerPrimaryAllocation", fields: [primaryAllocationId], references: [id])
+  allocations         Allocation[] @relation("ServerAllocations")
+  variables           ServerVariable[]
+
+  @@index([ownerId])
+  @@index([nodeId])
+  @@index([eggId])
+}
+
+model ServerVariable {
+  serverId       String      @db.Uuid
+  eggVariableId  String      @db.Uuid
+  value          String
+
+  server         Server      @relation(fields: [serverId], references: [id], onDelete: Cascade)
+  eggVariable    EggVariable @relation(fields: [eggVariableId], references: [id], onDelete: Cascade)
+
+  @@id([serverId, eggVariableId])
+}
+
+// ───────────── Audit ─────────────
+
+model AuditLog {
+  id          BigInt   @id @default(autoincrement())
+  actorId     String?  @db.Uuid // null jika aktor sudah dihapus atau sistem
+  actorLabel  String // snapshot username/"system"/"node:<nama>"
+  action      String // mis. "server.power.start", "auth.login.failed"
+  targetType  String? // "server" | "node" | "user" | "egg" | ...
+  targetId    String?
+  metadata    Json? // detail aksi; JANGAN simpan secret/token di sini
+  ip          String?
+  userAgent   String?
+  createdAt   DateTime @default(now())
+
+  actor       User?    @relation(fields: [actorId], references: [id], onDelete: SetNull)
+
+  @@index([actorId, createdAt])
+  @@index([targetType, targetId])
+  @@index([action])
+  @@index([createdAt])
+}
+
+// API key untuk API kompatibel Pterodactyl. PLTA = akses admin (hanya admin); PLTC = akses ke server milik pemilik.
+// Izin per resource: "none" | "read" | "write". Token asli tidak disimpan; hanya SHA-256-nya.
+enum ApiKeyKind {
+  PLTA
+  PLTC
+}
+
+model ApiKey {
+  id          String     @id @default(uuid()) @db.Uuid
+  userId      String     @db.Uuid
+  kind        ApiKeyKind
+  name        String
+  prefix      String // awalan token untuk tampilan (bukan rahasia lengkap)
+  tokenHash   String     @unique // SHA-256 token
+  permissions Json // { "<resource>": "none" | "read" | "write" }
+  lastUsedAt  DateTime?
+  revokedAt   DateTime?
+  createdAt   DateTime   @default(now())
+
+  user        User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, revokedAt])
+}
